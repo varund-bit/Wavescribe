@@ -573,6 +573,8 @@ async function handleLogout() {
   entries = [];
   selectedId = null;
   currentId = null;
+  chatHistory = [];
+  renderChat();
   updateAuthUi();
   openLoginPage();
 }

@@ -108,14 +108,8 @@ def _lookup_password_hash(username: str) -> Optional[str]:
     return None
 
 
-def _update_flashcards_in_storage(entry_id: str, flashcards: List[Dict]):
-    if hasattr(storage, "update_flashcards"):
-        storage.update_flashcards(entry_id, flashcards)
-        return
-    entry = storage.get_by_id(entry_id)
-    if entry is not None:
-        entry["flashcards"] = flashcards
-        storage._save()
+def _update_flashcards_in_storage(entry_id: str, flashcards: List[Dict], user: str):
+    storage.update_flashcards(entry_id, flashcards, owner=user)
 
 
 def require_auth(request: Request) -> str:
@@ -187,7 +181,9 @@ def _require_min_ai_duration(entry: dict):
         )
 
 
-def _generate_flashcards_from_transcript(transcript: str, num_cards: int = 6) -> List[Dict[str, str]]:
+def _generate_flashcards_from_transcript(
+    transcript: str, num_cards: int = 6
+) -> List[Dict[str, str]]:
     if not transcript or transcript == "No speech detected.":
         raise RuntimeError("No transcript text available to create flashcards.")
 
@@ -308,8 +304,8 @@ def _has_custom_title(entry: dict) -> bool:
     return bool(entry.get("custom_title"))
 
 
-def _set_title(entry_id: str, title: str, custom: bool = False):
-    entry = storage.get_by_id(entry_id)
+def _set_title(entry_id: str, title: str, user: str, custom: bool = False):
+    entry = storage.get_by_id(entry_id, owner=user)
     if entry:
         clean = (title or "").strip()
         if clean:
@@ -319,8 +315,8 @@ def _set_title(entry_id: str, title: str, custom: bool = False):
             storage._save()
 
 
-def _get_or_404(entry_id: str) -> dict:
-    entry = storage.get_by_id(entry_id)
+def _get_or_404(entry_id: str, user: str) -> dict:
+    entry = storage.get_by_id(entry_id, owner=user)
     if not entry:
         raise HTTPException(404, "Recording not found.")
     return entry
@@ -332,7 +328,7 @@ def _get_or_404(entry_id: str) -> dict:
 def upload_recording(
     file: UploadFile = File(...),
     duration: int = Form(0),
-    _user: str = Depends(require_auth),
+    user: str = Depends(require_auth),
 ):
     ext = os.path.splitext(file.filename or "")[1] or ".webm"
     path = os.path.splitext(storage.new_recording_path())[0] + ext
@@ -351,13 +347,13 @@ def upload_recording(
 
     print(f"[upload] saved {path} ({os.path.getsize(path)} bytes) -> transcript: {text[:80]!r}")
     text = text or "No speech detected."
-    entry = storage.add_entry(path, text, resolved_duration)
+    entry = storage.add_entry(path, text, resolved_duration, owner=user)
 
     try:
         if _duration_seconds(entry.get("duration")) >= MIN_AI_DURATION_SECONDS:
             title = ai.generate_title(text)
             if title and title != "Untitled Recording" and not _has_custom_title(entry):
-                _set_title(entry["id"], title, custom=False)
+                _set_title(entry["id"], title, user=user, custom=False)
                 entry["title"] = title
     except Exception as e:
         print(f"Title generation skipped: {e}")
@@ -366,35 +362,35 @@ def upload_recording(
 
 
 @app.get("/api/recordings")
-def list_recordings(_user: str = Depends(require_auth)):
-    return storage.get_all()
+def list_recordings(user: str = Depends(require_auth)):
+    return storage.get_all(owner=user)
 
 
 @app.get("/api/recordings/{entry_id}")
-def get_recording(entry_id: str, _user: str = Depends(require_auth)):
-    return _get_or_404(entry_id)
+def get_recording(entry_id: str, user: str = Depends(require_auth)):
+    return _get_or_404(entry_id, user)
 
 
 @app.patch("/api/recordings/{entry_id}")
-def rename_recording(entry_id: str, req: RenameRequest, _user: str = Depends(require_auth)):
-    entry = _get_or_404(entry_id)
+def rename_recording(entry_id: str, req: RenameRequest, user: str = Depends(require_auth)):
+    _get_or_404(entry_id, user)
     cleaned = (req.title or "").strip()
     if not cleaned:
         raise HTTPException(400, "Title cannot be empty.")
-    _set_title(entry_id, cleaned[:120], custom=True)
-    return _get_or_404(entry_id)
+    _set_title(entry_id, cleaned[:120], user=user, custom=True)
+    return _get_or_404(entry_id, user)
 
 
 @app.delete("/api/recordings/{entry_id}")
-def delete_recording(entry_id: str, _user: str = Depends(require_auth)):
-    _get_or_404(entry_id)
-    storage.delete_entry(entry_id)
+def delete_recording(entry_id: str, user: str = Depends(require_auth)):
+    _get_or_404(entry_id, user)
+    storage.delete_entry(entry_id, owner=user)
     return {"ok": True}
 
 
 @app.get("/api/recordings/{entry_id}/audio")
-def get_audio(entry_id: str, _user: str = Depends(require_auth)):
-    entry = _get_or_404(entry_id)
+def get_audio(entry_id: str, user: str = Depends(require_auth)):
+    entry = _get_or_404(entry_id, user)
     path = entry.get("audio_path", "")
     if not path or not os.path.exists(path):
         raise HTTPException(404, "Audio file missing.")
@@ -404,42 +400,42 @@ def get_audio(entry_id: str, _user: str = Depends(require_auth)):
 # ---------- AI features ----------
 
 @app.post("/api/recordings/{entry_id}/notes")
-def make_notes(entry_id: str, _user: str = Depends(require_auth)):
-    entry = _get_or_404(entry_id)
+def make_notes(entry_id: str, user: str = Depends(require_auth)):
+    entry = _get_or_404(entry_id, user)
     _require_min_ai_duration(entry)
     try:
         notes = ai.generate_notes(entry["transcript"])
     except RuntimeError as e:
         raise HTTPException(500, str(e))
-    storage.update_notes(entry_id, notes)
+    storage.update_notes(entry_id, notes, owner=user)
     topic = extract_topic_title(notes)
     if topic and not _has_custom_title(entry):
-        _set_title(entry_id, topic, custom=False)
-    refreshed = _get_or_404(entry_id)
+        _set_title(entry_id, topic, user=user, custom=False)
+    refreshed = _get_or_404(entry_id, user)
     return {"notes": notes, "title": refreshed["title"], "model": ai.last_model_used}
 
 
 @app.post("/api/recordings/{entry_id}/flashcards")
-def make_flashcards(entry_id: str, num_cards: int = 6, _user: str = Depends(require_auth)):
-    entry = _get_or_404(entry_id)
+def make_flashcards(entry_id: str, num_cards: int = 6, user: str = Depends(require_auth)):
+    entry = _get_or_404(entry_id, user)
     _require_min_ai_duration(entry)
     try:
         flashcards = _generate_flashcards_from_transcript(entry["transcript"], num_cards)
     except Exception as e:
         raise HTTPException(500, str(e))
-    _update_flashcards_in_storage(entry_id, flashcards)
+    _update_flashcards_in_storage(entry_id, flashcards, user=user)
     return {"flashcards": flashcards, "model": ai.last_model_used}
 
 
 @app.post("/api/recordings/{entry_id}/quiz")
-def make_quiz(entry_id: str, num_questions: int = 5, _user: str = Depends(require_auth)):
-    entry = _get_or_404(entry_id)
+def make_quiz(entry_id: str, num_questions: int = 5, user: str = Depends(require_auth)):
+    entry = _get_or_404(entry_id, user)
     _require_min_ai_duration(entry)
     try:
         quiz = ai.generate_quiz(entry["transcript"], num_questions)
     except Exception as e:
         raise HTTPException(500, str(e))
-    storage.update_quiz(entry_id, quiz)
+    storage.update_quiz(entry_id, quiz, owner=user)
     return {"quiz": quiz, "model": ai.last_model_used}
 
 
@@ -450,11 +446,11 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/api/chat")
-def chat(req: ChatRequest, _user: str = Depends(require_auth)):
+def chat(req: ChatRequest, user: str = Depends(require_auth)):
     try:
         answer = ai.ask_transcripts(
             req.question,
-            storage.get_all(),
+            storage.get_all(owner=user),
             scope_mode=req.scope,
             target_entry_id=req.entry_id,
         )
